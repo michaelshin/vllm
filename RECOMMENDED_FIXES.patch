@@ -1,0 +1,71 @@
+--- a/vllm/compilation/_cache_locks.py
++++ b/vllm/compilation/_cache_locks.py
+@@ -57,13 +57,23 @@ def WeakFileLock(
+ 
+     while True:
+         elapsed_time = time.time() - start_time
++        
++        # Check if we've exceeded the timeout
+         if timeout is not None and elapsed_time >= timeout:
+             raise Timeout(str(lock_file))
+-
++        
++        # Calculate how long we should wait in this acquire attempt
++        if timeout is not None:
++            remaining_time = timeout - elapsed_time
++            # Make sure we don't pass a negative or zero timeout
++            if remaining_time <= 0:
++                raise Timeout(str(lock_file))
++            acquire_timeout = min(log_interval, remaining_time)
++        else:
++            acquire_timeout = log_interval
++        
+         try:
+-            lock.acquire(timeout=min(log_interval, timeout - elapsed_time) if timeout else log_interval)
++            lock.acquire(timeout=acquire_timeout)
+         except Timeout:
+-            logger.info(
+-                f"Still waiting to acquire lock on {lock_file} (elapsed: {time.time() - start_time:.1f} seconds)"
+-            )
++            # Log progress and continue waiting
++            logger.info(f"Still waiting to acquire lock on {lock_file} (elapsed: {elapsed_time:.1f} seconds)")
++            continue
+         except NotImplementedError as e:
+             if "use SoftFileLock instead" in str(e):
+@@ -72,6 +82,9 @@ def WeakFileLock(
+                 )
+                 lock = SoftFileLock(lock_file, timeout=log_interval)
+                 continue
++            else:
++                # Re-raise if it's a different NotImplementedError
++                raise
+         else:
++            # Lock acquired successfully
+             break
+ 
+--- a/vllm/compilation/compiler_interface.py
++++ b/vllm/compilation/compiler_interface.py
+@@ -243,7 +243,17 @@ class InductorStandaloneAdaptor(CompilerInterface):
+         assert isinstance(handle, tuple)
+         assert isinstance(handle[0], str)
+         assert isinstance(handle[1], str)
++        
+         path = handle[1]
+-        inductor_compiled_graph = torch._inductor.CompiledArtifact.load(
+-            path=path, format="unpacked"
+-        )
++        
++        # Lock artifact loading to prevent corruption if another process is still saving
++        locks_dir = os.path.join(self.cache_dir, ".locks")
++        os.makedirs(locks_dir, exist_ok=True)
++        safe_key = os.path.basename(path)
++        safe_key = "".join(c for c in safe_key if c.isalnum() or c in "._-")[:100]
++        lock_path = os.path.join(locks_dir, f"artifact_{safe_key}.lock")
++        
++        with WeakFileLock(lock_path):
++            inductor_compiled_graph = torch._inductor.CompiledArtifact.load(
++                path=path, format="unpacked"
++            )
++        
+         return inductor_compiled_graph
+

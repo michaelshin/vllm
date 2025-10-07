@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils import is_torch_equal_or_newer, resolve_obj_by_qualname
 
+from ._cache_locks import WeakFileLock
 from .compiler_interface import (
     CompilerInterface,
     EagerAdaptor,
@@ -99,12 +100,18 @@ class CompilerManager:
         self.cache_file_path = os.path.join(cache_dir, "vllm_compile_cache.py")
 
         if not disable_cache and os.path.exists(self.cache_file_path):
-            # load the cache from the file
-            with open(self.cache_file_path) as f:
-                # we use ast.literal_eval to parse the data
-                # because it is a safe way to parse Python literals.
-                # do not use eval(), it is unsafe.
-                self.cache = ast.literal_eval(f.read())
+            # load the cache from the file with locking
+            locks_dir = os.path.join(cache_dir, ".locks")
+            os.makedirs(locks_dir, exist_ok=True)
+            lock_path = os.path.join(locks_dir, "vllm_compile_cache.py.lock")
+            
+            with WeakFileLock(lock_path):
+                if os.path.exists(self.cache_file_path):  # Double-check after acquiring lock
+                    with open(self.cache_file_path) as f:
+                        # we use ast.literal_eval to parse the data
+                        # because it is a safe way to parse Python literals.
+                        # do not use eval(), it is unsafe.
+                        self.cache = ast.literal_eval(f.read())
 
         self.compiler.initialize_cache(
             cache_dir=cache_dir, disable_cache=disable_cache, prefix=prefix
@@ -115,8 +122,15 @@ class CompilerManager:
             return
         printer = pprint.PrettyPrinter(indent=4)
         data = printer.pformat(self.cache)
-        with open(self.cache_file_path, "w") as f:
-            f.write(data)
+        
+        # Use locking when writing cache file to prevent corruption
+        locks_dir = os.path.join(self.cache_dir, ".locks")
+        os.makedirs(locks_dir, exist_ok=True)
+        lock_path = os.path.join(locks_dir, "vllm_compile_cache.py.lock")
+        
+        with WeakFileLock(lock_path):
+            with open(self.cache_file_path, "w") as f:
+                f.write(data)
 
     def load(
         self,
@@ -578,12 +592,28 @@ class VllmBackend:
             self.compilation_config.cache_dir = cache_dir
 
         cache_dir = self.compilation_config.cache_dir
-        os.makedirs(cache_dir, exist_ok=True)
+        
+        # Use locking for directory creation to prevent race conditions
+        locks_dir = os.path.join(cache_dir, ".locks")
+        os.makedirs(locks_dir, exist_ok=True)
+        import hashlib
+        cache_dir_hash = hashlib.md5(cache_dir.encode()).hexdigest()[:10]
+        lock_path = os.path.join(locks_dir, f"dir_creation_{cache_dir_hash}.lock")
+        
+        with WeakFileLock(lock_path):
+            os.makedirs(cache_dir, exist_ok=True)
+            
         self.compilation_config.cache_dir = cache_dir
         rank = vllm_config.parallel_config.rank
         dp_rank = vllm_config.parallel_config.data_parallel_rank
         local_cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}", self.prefix)
-        os.makedirs(local_cache_dir, exist_ok=True)
+        
+        local_cache_dir_hash = hashlib.md5(local_cache_dir.encode()).hexdigest()[:10]
+        local_lock_path = os.path.join(locks_dir, f"dir_creation_{local_cache_dir_hash}.lock")
+        
+        with WeakFileLock(local_lock_path):
+            os.makedirs(local_cache_dir, exist_ok=True)
+            
         self.compilation_config.local_cache_dir = local_cache_dir
 
         disable_cache = envs.VLLM_DISABLE_COMPILE_CACHE
@@ -641,17 +671,24 @@ class VllmBackend:
 
         graph_path = os.path.join(local_cache_dir, "computation_graph.py")
         if not os.path.exists(graph_path):
-            # code adapted from https://github.com/thuml/depyf/blob/dab831108a752d1facc00acdd6d4243891845c37/depyf/explain/patched_lazy_format_graph_code.py#L30 # noqa
-            # use `print_readable` because it can include submodules
-            src = (
+            # Use locking when writing computation graph to prevent corruption
+            locks_dir = os.path.join(local_cache_dir, ".locks")
+            os.makedirs(locks_dir, exist_ok=True)
+            lock_path = os.path.join(locks_dir, "computation_graph.py.lock")
+            
+            with WeakFileLock(lock_path):
+                if not os.path.exists(graph_path):  # Double-check after acquiring lock
+                    # code adapted from https://github.com/thuml/depyf/blob/dab831108a752d1facc00acdd6d4243891845c37/depyf/explain/patched_lazy_format_graph_code.py#L30 # noqa
+                    # use `print_readable` because it can include submodules
+                    src = (
                 "from __future__ import annotations\nimport torch\n"
-                + self.split_gm.print_readable(print_output=False)
-            )
+                        + self.split_gm.print_readable(print_output=False)
+                    )
             src = src.replace("<lambda>", "GraphModule")
-            with open(graph_path, "w") as f:
-                f.write(src)
+                    with open(graph_path, "w") as f:
+                        f.write(src)
 
-            logger.debug("Computation graph saved to %s", graph_path)
+                    logger.debug("Computation graph saved to %s", graph_path)
 
         self._called = True
 

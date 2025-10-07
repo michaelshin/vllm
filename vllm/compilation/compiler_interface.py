@@ -17,6 +17,7 @@ from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig
 from vllm.utils import is_torch_equal_or_newer
 
+from ._cache_locks import WeakFileLock
 from .inductor_pass import pass_context
 
 
@@ -221,8 +222,15 @@ class InductorStandaloneAdaptor(CompilerInterface):
         assert key is not None
         path = os.path.join(self.cache_dir, key)
         if not envs.VLLM_DISABLE_COMPILE_CACHE:
-            compiled_graph.save(path=path, format="unpacked")
-            compilation_counter.num_compiled_artifacts_saved += 1
+            # Use locking when saving artifacts to prevent corruption
+            locks_dir = os.path.join(self.cache_dir, ".locks")
+            os.makedirs(locks_dir, exist_ok=True)
+            safe_key = "".join(c for c in key if c.isalnum() or c in "._-")[:100]
+            lock_path = os.path.join(locks_dir, f"artifact_{safe_key}.lock")
+            
+            with WeakFileLock(lock_path):
+                compiled_graph.save(path=path, format="unpacked")
+                compilation_counter.num_compiled_artifacts_saved += 1
         return compiled_graph, (key, path)
 
     def load(
@@ -283,11 +291,26 @@ class InductorAdaptor(CompilerInterface):
         # set flags so that Inductor and Triton store their cache
         # in the cache_dir, then users only need to copy the cache_dir
         # to another machine to reuse the cache.
+        
+        # Use locking for cache directory creation to prevent race conditions
+        locks_dir = os.path.join(self.base_cache_dir, ".locks")
+        os.makedirs(locks_dir, exist_ok=True)
+        
         inductor_cache = os.path.join(self.base_cache_dir, "inductor_cache")
-        os.makedirs(inductor_cache, exist_ok=True)
+        import hashlib
+        inductor_hash = hashlib.md5(inductor_cache.encode()).hexdigest()[:10]
+        inductor_lock_path = os.path.join(locks_dir, f"dir_creation_{inductor_hash}.lock")
+        
+        with WeakFileLock(inductor_lock_path):
+            os.makedirs(inductor_cache, exist_ok=True)
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
+        
         triton_cache = os.path.join(self.base_cache_dir, "triton_cache")
-        os.makedirs(triton_cache, exist_ok=True)
+        triton_hash = hashlib.md5(triton_cache.encode()).hexdigest()[:10]
+        triton_lock_path = os.path.join(locks_dir, f"dir_creation_{triton_hash}.lock")
+        
+        with WeakFileLock(triton_lock_path):
+            os.makedirs(triton_cache, exist_ok=True)
         os.environ["TRITON_CACHE_DIR"] = triton_cache
 
     def compile(
