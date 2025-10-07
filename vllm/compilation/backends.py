@@ -20,7 +20,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils import is_torch_equal_or_newer, resolve_obj_by_qualname
 
-from ._cache_locks import WeakFileLock
+from ._cache_locks import WeakFileLock, get_lock_path, locked_directory_creation
 from .compiler_interface import (
     CompilerInterface,
     EagerAdaptor,
@@ -101,12 +101,11 @@ class CompilerManager:
 
         if not disable_cache and os.path.exists(self.cache_file_path):
             # load the cache from the file with locking
-            locks_dir = os.path.join(cache_dir, ".locks")
-            os.makedirs(locks_dir, exist_ok=True)
-            lock_path = os.path.join(locks_dir, "vllm_compile_cache.py.lock")
-            
+            lock_path = get_lock_path(cache_dir, "vllm_compile_cache.py")
             with WeakFileLock(lock_path):
-                if os.path.exists(self.cache_file_path):  # Double-check after acquiring lock
+                if os.path.exists(
+                    self.cache_file_path
+                ):  # Double-check after acquiring lock
                     with open(self.cache_file_path) as f:
                         # we use ast.literal_eval to parse the data
                         # because it is a safe way to parse Python literals.
@@ -122,15 +121,11 @@ class CompilerManager:
             return
         printer = pprint.PrettyPrinter(indent=4)
         data = printer.pformat(self.cache)
-        
+
         # Use locking when writing cache file to prevent corruption
-        locks_dir = os.path.join(self.cache_dir, ".locks")
-        os.makedirs(locks_dir, exist_ok=True)
-        lock_path = os.path.join(locks_dir, "vllm_compile_cache.py.lock")
-        
-        with WeakFileLock(lock_path):
-            with open(self.cache_file_path, "w") as f:
-                f.write(data)
+        lock_path = get_lock_path(self.cache_dir, "vllm_compile_cache.py")
+        with WeakFileLock(lock_path), open(self.cache_file_path, "w") as f:
+            f.write(data)
 
     def load(
         self,
@@ -181,70 +176,134 @@ class CompilerManager:
 
         compiled_graph = None
 
-        # try to load from the cache
-        compiled_graph = self.load(graph, example_inputs, graph_index, runtime_shape)
-        if compiled_graph is not None:
-            if graph_index == num_graphs - 1:
-                # after loading the last graph for this shape, record the time.
-                # there can be multiple graphs due to piecewise compilation.
-                now = time.time()
-                elapsed = now - compilation_start_time
-                if runtime_shape is None:
-                    logger.info(
-                        "Directly load the compiled graph(s) for dynamic shape "
-                        "from the cache, took %.3f s",
-                        elapsed,
-                    )
-                else:
-                    logger.info(
-                        "Directly load the compiled graph(s) for shape %s "
-                        "from the cache, took %.3f s",
-                        str(runtime_shape),
-                        elapsed,
-                    )
-            return compiled_graph
-
-        # no compiler cached the graph, or the cache is disabled,
-        # we need to compile it
-        if isinstance(self.compiler, InductorAdaptor):
-            # Let compile_fx generate a key for us
-            maybe_key = None
-        else:
-            maybe_key = f"artifact_shape_{runtime_shape}_subgraph_{graph_index}"
-        compiled_graph, handle = self.compiler.compile(
-            graph, example_inputs, additional_inductor_config, runtime_shape, maybe_key
+        # Create a unique lock identifier for this specific compilation
+        # to prevent concurrent compilation of the same graph
+        cache_key = (runtime_shape, graph_index, self.compiler.name)
+        lock_name = (
+            f"compile_shape_{runtime_shape}_graph_{graph_index}_{self.compiler.name}"
         )
 
-        assert compiled_graph is not None, "Failed to compile the graph"
+        # Use write lock to ensure only one process compiles at a time
+        # If another process is already compiling, this will wait
+        if not self.disable_cache:
+            lock_path = get_lock_path(self.cache_dir, lock_name)
+            with WeakFileLock(lock_path):
+                # Double-check if cache exists after acquiring lock
+                # Another process may have completed compilation while we waited
+                compiled_graph = self.load(
+                    graph, example_inputs, graph_index, runtime_shape
+                )
+                if compiled_graph is not None:
+                    if graph_index == num_graphs - 1:
+                        now = time.time()
+                        elapsed = now - compilation_start_time
+                        if runtime_shape is None:
+                            logger.info(
+                                "Directly load the compiled graph(s) for dynamic shape "
+                                "from the cache (after waiting for lock), took %.3f s",
+                                elapsed,
+                            )
+                        else:
+                            logger.info(
+                                "Directly load the compiled graph(s) for shape %s "
+                                "from the cache (after waiting for lock), took %.3f s",
+                                str(runtime_shape),
+                                elapsed,
+                            )
+                    return compiled_graph
 
-        # store the artifact in the cache
-        if not envs.VLLM_DISABLE_COMPILE_CACHE and handle is not None:
-            self.cache[(runtime_shape, graph_index, self.compiler.name)] = handle
-            compilation_counter.num_cache_entries_updated += 1
-            self.is_cache_updated = True
-            if graph_index == 0:
-                # adds some info logging for the first graph
-                if runtime_shape is None:
-                    logger.info("Cache the graph for dynamic shape for later use")
+                # Still not in cache, we need to compile it
+                logger.debug(
+                    "Acquired compilation lock for shape %s, graph %s, compiler %s - starting compilation",
+                    runtime_shape,
+                    graph_index,
+                    self.compiler.name,
+                )
+
+                if isinstance(self.compiler, InductorAdaptor):
+                    # Let compile_fx generate a key for us
+                    maybe_key = None
                 else:
-                    logger.info(
-                        "Cache the graph of shape %s for later use", str(runtime_shape)
-                    )
-            if runtime_shape is None:
-                logger.debug(
-                    "Store the %s-th graph for dynamic shape from %s via handle %s",
-                    graph_index,
-                    self.compiler.name,
-                    handle,
+                    maybe_key = f"artifact_shape_{runtime_shape}_subgraph_{graph_index}"
+                compiled_graph, handle = self.compiler.compile(
+                    graph,
+                    example_inputs,
+                    additional_inductor_config,
+                    runtime_shape,
+                    maybe_key,
                 )
+
+                assert compiled_graph is not None, "Failed to compile the graph"
+
+                # store the artifact in the cache
+                if handle is not None:
+                    self.cache[cache_key] = handle
+                    compilation_counter.num_cache_entries_updated += 1
+                    self.is_cache_updated = True
+                    if graph_index == 0:
+                        # adds some info logging for the first graph
+                        if runtime_shape is None:
+                            logger.info(
+                                "Cache the graph for dynamic shape for later use"
+                            )
+                        else:
+                            logger.info(
+                                "Cache the graph of shape %s for later use",
+                                str(runtime_shape),
+                            )
+                    if runtime_shape is None:
+                        logger.debug(
+                            "Store the %s-th graph for dynamic shape from %s via handle %s",
+                            graph_index,
+                            self.compiler.name,
+                            handle,
+                        )
+                    else:
+                        logger.debug(
+                            "Store the %s-th graph for shape %s from %s via handle %s",
+                            graph_index,
+                            str(runtime_shape),
+                            self.compiler.name,
+                            handle,
+                        )
+        else:
+            # Cache disabled, just try to load without lock, then compile if needed
+            compiled_graph = self.load(
+                graph, example_inputs, graph_index, runtime_shape
+            )
+            if compiled_graph is not None:
+                if graph_index == num_graphs - 1:
+                    now = time.time()
+                    elapsed = now - compilation_start_time
+                    if runtime_shape is None:
+                        logger.info(
+                            "Directly load the compiled graph(s) for dynamic shape "
+                            "from the cache, took %.3f s",
+                            elapsed,
+                        )
+                    else:
+                        logger.info(
+                            "Directly load the compiled graph(s) for shape %s "
+                            "from the cache, took %.3f s",
+                            str(runtime_shape),
+                            elapsed,
+                        )
+                return compiled_graph
+
+            # Compile without cache
+            if isinstance(self.compiler, InductorAdaptor):
+                maybe_key = None
             else:
-                logger.debug(
-                    "Store the %s-th graph for shape %s from %s via handle %s",
-                    graph_index,
-                    str(runtime_shape),
-                    self.compiler.name,
-                    handle,
-                )
+                maybe_key = f"artifact_shape_{runtime_shape}_subgraph_{graph_index}"
+            compiled_graph, handle = self.compiler.compile(
+                graph,
+                example_inputs,
+                additional_inductor_config,
+                runtime_shape,
+                maybe_key,
+            )
+
+            assert compiled_graph is not None, "Failed to compile the graph"
 
         # after compiling the last graph, record the end time
         if graph_index == num_graphs - 1:
@@ -592,28 +651,19 @@ class VllmBackend:
             self.compilation_config.cache_dir = cache_dir
 
         cache_dir = self.compilation_config.cache_dir
-        
+
         # Use locking for directory creation to prevent race conditions
-        locks_dir = os.path.join(cache_dir, ".locks")
-        os.makedirs(locks_dir, exist_ok=True)
-        import hashlib
-        cache_dir_hash = hashlib.md5(cache_dir.encode()).hexdigest()[:10]
-        lock_path = os.path.join(locks_dir, f"dir_creation_{cache_dir_hash}.lock")
-        
-        with WeakFileLock(lock_path):
-            os.makedirs(cache_dir, exist_ok=True)
-            
+        with locked_directory_creation(cache_dir):
+            pass  # Directory is created within the context manager
+
         self.compilation_config.cache_dir = cache_dir
         rank = vllm_config.parallel_config.rank
         dp_rank = vllm_config.parallel_config.data_parallel_rank
         local_cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}", self.prefix)
-        
-        local_cache_dir_hash = hashlib.md5(local_cache_dir.encode()).hexdigest()[:10]
-        local_lock_path = os.path.join(locks_dir, f"dir_creation_{local_cache_dir_hash}.lock")
-        
-        with WeakFileLock(local_lock_path):
-            os.makedirs(local_cache_dir, exist_ok=True)
-            
+
+        with locked_directory_creation(local_cache_dir):
+            pass  # Directory is created within the context manager
+
         self.compilation_config.local_cache_dir = local_cache_dir
 
         disable_cache = envs.VLLM_DISABLE_COMPILE_CACHE
@@ -672,22 +722,18 @@ class VllmBackend:
         graph_path = os.path.join(local_cache_dir, "computation_graph.py")
         if not os.path.exists(graph_path):
             # Use locking when writing computation graph to prevent corruption
-            locks_dir = os.path.join(local_cache_dir, ".locks")
-            os.makedirs(locks_dir, exist_ok=True)
-            lock_path = os.path.join(locks_dir, "computation_graph.py.lock")
-            
+            lock_path = get_lock_path(local_cache_dir, "computation_graph.py")
             with WeakFileLock(lock_path):
                 if not os.path.exists(graph_path):  # Double-check after acquiring lock
                     # code adapted from https://github.com/thuml/depyf/blob/dab831108a752d1facc00acdd6d4243891845c37/depyf/explain/patched_lazy_format_graph_code.py#L30 # noqa
                     # use `print_readable` because it can include submodules
                     src = (
-                "from __future__ import annotations\nimport torch\n"
+                        "from __future__ import annotations\nimport torch\n"
                         + self.split_gm.print_readable(print_output=False)
                     )
-            src = src.replace("<lambda>", "GraphModule")
+                    src = src.replace("<lambda>", "GraphModule")
                     with open(graph_path, "w") as f:
                         f.write(src)
-
                     logger.debug("Computation graph saved to %s", graph_path)
 
         self._called = True

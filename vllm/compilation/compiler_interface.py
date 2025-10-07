@@ -17,7 +17,7 @@ from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig
 from vllm.utils import is_torch_equal_or_newer
 
-from ._cache_locks import WeakFileLock
+from ._cache_locks import WeakFileLock, get_lock_path, locked_directory_creation
 from .inductor_pass import pass_context
 
 
@@ -223,11 +223,7 @@ class InductorStandaloneAdaptor(CompilerInterface):
         path = os.path.join(self.cache_dir, key)
         if not envs.VLLM_DISABLE_COMPILE_CACHE:
             # Use locking when saving artifacts to prevent corruption
-            locks_dir = os.path.join(self.cache_dir, ".locks")
-            os.makedirs(locks_dir, exist_ok=True)
-            safe_key = "".join(c for c in key if c.isalnum() or c in "._-")[:100]
-            lock_path = os.path.join(locks_dir, f"artifact_{safe_key}.lock")
-            
+            lock_path = get_lock_path(self.cache_dir, f"artifact_{key}")
             with WeakFileLock(lock_path):
                 compiled_graph.save(path=path, format="unpacked")
                 compilation_counter.num_compiled_artifacts_saved += 1
@@ -244,10 +240,22 @@ class InductorStandaloneAdaptor(CompilerInterface):
         assert isinstance(handle, tuple)
         assert isinstance(handle[0], str)
         assert isinstance(handle[1], str)
+        key = handle[0]
         path = handle[1]
-        inductor_compiled_graph = torch._inductor.CompiledArtifact.load(
-            path=path, format="unpacked"
-        )
+
+        # Use locking when loading artifacts to ensure we don't read
+        # a partially written artifact from another process
+        if not envs.VLLM_DISABLE_COMPILE_CACHE:
+            lock_path = get_lock_path(self.cache_dir, f"artifact_{key}")
+            with WeakFileLock(lock_path):
+                inductor_compiled_graph = torch._inductor.CompiledArtifact.load(
+                    path=path, format="unpacked"
+                )
+        else:
+            inductor_compiled_graph = torch._inductor.CompiledArtifact.load(
+                path=path, format="unpacked"
+            )
+
         from torch._inductor.compile_fx import graph_returns_tuple
 
         returns_tuple = graph_returns_tuple(graph)
@@ -291,27 +299,15 @@ class InductorAdaptor(CompilerInterface):
         # set flags so that Inductor and Triton store their cache
         # in the cache_dir, then users only need to copy the cache_dir
         # to another machine to reuse the cache.
-        
+
         # Use locking for cache directory creation to prevent race conditions
-        locks_dir = os.path.join(self.base_cache_dir, ".locks")
-        os.makedirs(locks_dir, exist_ok=True)
-        
         inductor_cache = os.path.join(self.base_cache_dir, "inductor_cache")
-        import hashlib
-        inductor_hash = hashlib.md5(inductor_cache.encode()).hexdigest()[:10]
-        inductor_lock_path = os.path.join(locks_dir, f"dir_creation_{inductor_hash}.lock")
-        
-        with WeakFileLock(inductor_lock_path):
-            os.makedirs(inductor_cache, exist_ok=True)
-        os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
-        
+        with locked_directory_creation(inductor_cache):
+            os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
+
         triton_cache = os.path.join(self.base_cache_dir, "triton_cache")
-        triton_hash = hashlib.md5(triton_cache.encode()).hexdigest()[:10]
-        triton_lock_path = os.path.join(locks_dir, f"dir_creation_{triton_hash}.lock")
-        
-        with WeakFileLock(triton_lock_path):
-            os.makedirs(triton_cache, exist_ok=True)
-        os.environ["TRITON_CACHE_DIR"] = triton_cache
+        with locked_directory_creation(triton_cache):
+            os.environ["TRITON_CACHE_DIR"] = triton_cache
 
     def compile(
         self,
