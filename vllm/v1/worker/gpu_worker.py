@@ -151,6 +151,19 @@ class Worker(WorkerBase):
         ):
             self.model_runner.init_fp8_kv_scales()
 
+    def initialize_connector(self) -> None:
+        """Initialize a deferred KV connector.
+
+        This should be called after checkpoint restore to bind to the new
+        container IP address. Only valid when the connector was configured
+        with lazy_init=True in KVTransferConfig.
+        """
+        from vllm.distributed.kv_transfer.kv_transfer_state import (
+            initialize_deferred_connector,
+        )
+
+        initialize_deferred_connector()
+
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if self.vllm_config.model_config.enable_sleep_mode:
             from vllm.device_allocator.cumem import CuMemAllocator

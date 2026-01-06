@@ -495,6 +495,15 @@ class EngineCore:
     def is_sleeping(self) -> bool:
         return self.model_executor.is_sleeping
 
+    def initialize_connector(self) -> None:
+        """Initialize a deferred KV connector.
+
+        This should be called after checkpoint restore to bind to the new
+        container IP address. Only valid when the connector was configured
+        with lazy_init=True in KVTransferConfig.
+        """
+        self.model_executor.initialize_connector()
+
     def execute_dummy_batch(self):
         self.model_executor.execute_dummy_batch()
 

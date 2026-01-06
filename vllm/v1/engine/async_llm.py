@@ -768,6 +768,21 @@ class AsyncLLM(EngineClient):
     async def is_sleeping(self) -> bool:
         return await self.engine_core.is_sleeping_async()
 
+    async def initialize_connector(self) -> None:
+        """Initialize a deferred KV connector.
+
+        This should be called after checkpoint restore to bind to the new
+        container IP address. Only valid when the connector was configured
+        with lazy_init=True in KVTransferConfig.
+
+        This is useful for checkpoint/restore workflows where network bindings
+        must happen after container restoration with a new IP address.
+
+        Raises:
+            RuntimeError: If the connector is not in the DEFERRED state.
+        """
+        await self.engine_core.initialize_connector_async()
+
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""
         return await self.engine_core.add_lora_async(lora_request)

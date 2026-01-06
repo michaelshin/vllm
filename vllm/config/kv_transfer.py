@@ -64,6 +64,11 @@ class KVTransferConfig:
     enable_permute_local_kv: bool = False
     """Experiment feature flag to enable HND to NHD KV Transfer"""
 
+    lazy_init: bool = False
+    """Defer connector initialization until explicit call to initialize_connector().
+    This is useful for checkpoint/restore workflows where network bindings must
+    happen after container restoration with a new IP address."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,

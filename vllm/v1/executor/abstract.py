@@ -334,6 +334,15 @@ class Executor(ABC):
         if not self.sleeping_tags:
             self.is_sleeping = False
 
+    def initialize_connector(self) -> None:
+        """Initialize a deferred KV connector.
+
+        This should be called after checkpoint restore to bind to the new
+        container IP address. Only valid when the connector was configured
+        with lazy_init=True in KVTransferConfig.
+        """
+        self.collective_rpc("initialize_connector")
+
     def reinitialize_distributed(
         self, reconfig_request: ReconfigureDistributedRequest
     ) -> None:
